@@ -1,0 +1,83 @@
+# Test: FWTS denoiser + SPyNet flow (streaming FWTSInfer)
+name: raw_video_fwts_c64_raw
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  val_raw:
+    type: RawVideoDataset
+    valsetdir: /data/lys/rxw/raw_test
+    raw_subdir: ~
+
+    height: 3000
+    width: 4000
+
+    white_level: 1023
+    blacklevel: 64
+
+    num_validation_frames: 85
+
+    gt_raw_subdir: ~
+
+network_g:
+  type: FWTSInfer
+  num_segments: 12
+  stage_num: 2
+  in_ch: 4
+  out_ch: 4
+  chns: [64, 128, 256]
+  shift_input: false
+  norm: 'none'
+  interm_ch: 64
+  act: 'relu6'
+  pre_hidden_ch: 24
+  pre_num_blocks: 2
+  spynet_pretrained: Experimental_root/flow_model/spynet.pth
+  isp_r_gain: 1.8
+  isp_b_gain: 1.5
+  isp_gamma: 2.2
+  max_flow: ~
+  shift_div: 8
+  enable_shift: true
+  pretrain_ckpt: ~
+  pretrain_flow_ckpt: ~
+  strict_load_flow: false
+
+path:
+  pretrain_network_g: experiments/fwts_c64_raw/models/net_g_395000.pth
+  strict_load_g: false
+  visualization: results/test_fwts_rxw_flow
+
+test_raw_fwts:
+  output_dir: results/test_fwts_rxw_flow
+  patch_size: 0
+  save_suffix: _denoised.png
+  lq_suffix: _lq.png
+  save_flow_vis: true
+  flow_suffix: _flow.png
+  print_flow_stats: true
+  flow_mag_percentile: 99
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: True
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

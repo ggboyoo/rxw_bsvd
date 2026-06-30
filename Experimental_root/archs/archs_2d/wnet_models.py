@@ -2,6 +2,8 @@ import torch
 import torch.nn as nn
 import numpy as np
 
+from Experimental_root.archs.flow_shift_ops import apply_flow_past_shift
+
 class CvBlock(nn.Module):
     '''(Conv2d => BN => ReLU) x 2'''
 
@@ -44,6 +46,69 @@ def get_act_function(act):
     elif act == 'none':
         act_fn =nn.Identity
     return act_fn
+
+
+class FWSBlock(nn.Module):
+    """(optional shift => Conv => BN => ReLU) x2 on [N,F,C,H,W], same depth as CvBlock."""
+
+    def __init__(
+        self,
+        in_ch,
+        out_ch,
+        num=2,
+        enable_shift=True,
+        shift_div=8,
+        align_corners=True,
+        norm='bn',
+        bias=True,
+        act='relu',
+    ):
+        super(FWSBlock, self).__init__()
+        if int(num) != 2:
+            raise ValueError(f"FWSBlock only supports num=2 (CvBlock depth), got num={num}")
+        self.enable_shift = bool(enable_shift)
+        self.shift_div = shift_div
+        self.align_corners = align_corners
+        norm_fn = get_norm_function(norm)
+        act_fn = get_act_function(act)
+
+        self.conv0 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=bias)
+        self.norm0 = norm_fn(out_ch)
+        self.act0 = act_fn(inplace=True)
+        self.conv1 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1, bias=bias)
+        self.norm1 = norm_fn(out_ch)
+        self.act1 = act_fn(inplace=True)
+
+    def forward(self, x_seq, flow_seq):
+        """
+        Args:
+            x_seq: [N, F, C, H, W]
+            flow_seq: [N, F-1, 2, H, W]
+        Returns:
+            [N, F, out_ch, H, W]
+        """
+        n, f = x_seq.shape[:2]
+
+        if self.enable_shift:
+            x_seq = apply_flow_past_shift(
+                x_seq, flow_seq, self.shift_div, self.align_corners
+            )
+        c, h, w = x_seq.shape[2:]
+        x = x_seq.reshape(n * f, c, h, w)
+        x = self.act0(self.norm0(self.conv0(x)))
+        _, c2, h2, w2 = x.shape
+        x_seq = x.reshape(n, f, c2, h2, w2)
+
+        if self.enable_shift:
+            x_seq = apply_flow_past_shift(
+                x_seq, flow_seq, self.shift_div, self.align_corners
+            )
+        c, h, w = x_seq.shape[2:]
+        x = x_seq.reshape(n * f, c, h, w)
+        x = self.act1(self.norm1(self.conv1(x)))
+        _, c2, h2, w2 = x.shape
+        return x.reshape(n, f, c2, h2, w2)
+
 
 class InputCvBlock(nn.Module):
     '''(Conv with num_in_frames groups => BN => ReLU) + (Conv => BN => ReLU)'''
@@ -276,3 +341,108 @@ class WNet(nn.Module):
             x = self.nets_list[i](x)
         # if debug: x_temp2 = x
         return x
+
+
+class DenBlockRaw(nn.Module):
+    """Raw denoising block with 4-channel residual output."""
+
+    def __init__(self, chns=[32, 64, 128], out_ch=4, in_ch=4, shift_input=False, norm='bn', bias=True, act='relu', interm_ch=30, blind=False):
+        super(DenBlockRaw, self).__init__()
+        self.chs_lyr0, self.chs_lyr1, self.chs_lyr2 = chns
+
+        if shift_input:
+            self.inc = CvBlock(in_ch=in_ch, out_ch=self.chs_lyr0, norm=norm, bias=bias, act=act)
+        else:
+            self.inc = InputCvBlock(
+                num_in_frames=1, out_ch=self.chs_lyr0, in_ch=in_ch, norm=norm, bias=bias, act=act, interm_ch=interm_ch, blind=blind)
+        self.downc0 = DownBlock(in_ch=self.chs_lyr0, out_ch=self.chs_lyr1, norm=norm, bias=bias, act=act)
+        self.downc1 = DownBlock(in_ch=self.chs_lyr1, out_ch=self.chs_lyr2, norm=norm, bias=bias, act=act)
+        self.upc2 = UpBlock(in_ch=self.chs_lyr2, out_ch=self.chs_lyr1, norm=norm, bias=bias, act=act)
+        self.upc1 = UpBlock(in_ch=self.chs_lyr1, out_ch=self.chs_lyr0, norm=norm, bias=bias, act=act)
+        self.outc = OutputCvBlock(in_ch=self.chs_lyr0, out_ch=out_ch, norm=norm, bias=bias, act=act)
+
+        self.reset_params()
+
+    @staticmethod
+    def weight_init(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+
+    def reset_params(self):
+        for _, m in enumerate(self.modules()):
+            self.weight_init(m)
+
+    def forward(self, in1):
+        x0 = self.inc(in1)
+        x1 = self.downc0(x0)
+        x2 = self.downc1(x1)
+        x2 = self.upc2(x2)
+        x1 = self.upc1(x1 + x2)
+        x = self.outc(x0 + x1)
+
+        # Raw residual: 4-channel to 4-channel.
+        x[:, :4, :, :] = in1[:, :4, :, :] - x[:, :4, :, :]
+        return x
+
+
+class WNetRaw(nn.Module):
+    def __init__(self, chns=[32, 64, 128], mid_ch=4, shift_input=False, stage_num=2, in_ch=4, out_ch=4, norm='bn', act='relu', interm_ch=30, blind=False):
+        super(WNetRaw, self).__init__()
+
+        self.stage_num = stage_num
+        self.nets_list = nn.ModuleList()
+        for i in np.arange(stage_num):
+            if i == 0:
+                stage_in_ch = in_ch
+            else:
+                stage_in_ch = mid_ch
+            if i == (stage_num - 1):
+                stage_out_ch = out_ch
+            else:
+                stage_out_ch = mid_ch
+
+            if i == 0:
+                self.nets_list.append(
+                    DenBlockRaw(
+                        chns=chns,
+                        out_ch=stage_out_ch,
+                        in_ch=stage_in_ch,
+                        shift_input=shift_input,
+                        norm=norm,
+                        act=act,
+                        blind=blind,
+                        interm_ch=interm_ch,
+                    )
+                )
+            else:
+                self.nets_list.append(
+                    DenBlockRaw(
+                        chns=chns,
+                        out_ch=stage_out_ch,
+                        in_ch=stage_in_ch,
+                        shift_input=shift_input,
+                        norm=norm,
+                        act=act,
+                        interm_ch=interm_ch,
+                    )
+                )
+
+        self.reset_params()
+
+    @staticmethod
+    def weight_init(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+
+    def reset_params(self):
+        for _, m in enumerate(self.modules()):
+            self.weight_init(m)
+
+    def forward(self, x, debug=False):
+        for i in np.arange(self.stage_num):
+            if debug:
+                x_temp1 = x
+            x = self.nets_list[i](x)
+        return x
+
+

@@ -1,0 +1,68 @@
+# =============================================================================
+# TSN_SingleShiftStreaming — frame-by-frame RAW inference
+# =============================================================================
+# Used by:  python test_single_shift_streaming.py -opt options/test/raw_video_single_shift_streaming.yml
+#
+# Weights: TSN_SingleShift checkpoint (base_model.nets_list.*), same as training.
+#   e.g. experiments/bsvd_c64_single_shift_warm/models/net_g_latest.pth
+#
+# Streaming: one denoised frame per input frame (MSVD-style, shift_num=max_delay for log only).
+# =============================================================================
+
+name: raw_video_single_shift_streaming
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  val_raw:
+    type: RawVideoDataset
+    valsetdir: datasets/rxw-001
+    raw_subdir: ~
+    height: 3000
+    width: 4000
+    white_level: 1023
+    blacklevel: 64
+    num_validation_frames: 85
+    gt_raw_subdir: ~
+    isp_r_gain: 1.6597222
+    isp_b_gain: 2.6186523
+    isp_gamma: 2.2
+
+network_g:
+  type: TSN_SingleShiftStreaming
+  num_segments: 15
+  base_model: WNet_multistage_raw
+  shift_type: no_temporal_shift
+  shift_div: 8
+  disable_internal_tsm: true
+  temporal_max_delay: 4
+  use_single_temporal_bank: true
+  net2d_opt:
+    chns: [64, 128, 256]
+    mid_ch: 64
+    shift_input: false
+    norm: 'none'
+    interm_ch: 64
+    act: 'relu6'
+    in_ch: 4
+    out_ch: 4
+  pretrain_ckpt: ~
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: false
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: true
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: false

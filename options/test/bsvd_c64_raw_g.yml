@@ -1,0 +1,70 @@
+# general settings
+name: bsvd_c64_raw_g
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+# dataset and data loader settings
+datasets:
+  val_1:
+    name: rxw001
+    type: ValFolderRawDataset
+    valsetdir: datasets/rxw-001/001_frames
+    num_validation_frames: 85
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+# network structures
+network_g:
+  type: BSVDRaw_G
+  chns: [64, 128, 256]
+  mid_ch: 64
+  shift_input: False
+  norm: 'none'
+  interm_ch: 64
+  act: 'relu6'
+  in_ch: 5   # 4ch raw + 1ch g-value map
+  out_ch: 4
+  pretrain_ckpt: "bsvd_rxw_last.pth"
+
+# path
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+
+# validation settings
+val:
+  val_freq: !!float 1e0
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: True
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+    psnr_float:
+      type: calculate_psnr_float
+      crop_border: 2
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 2
+      test_y_channel: false
+
+# logging settings
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

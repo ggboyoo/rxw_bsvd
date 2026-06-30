@@ -1,0 +1,131 @@
+# BSVD 单次 multi-delay causal shift（TSN_SingleShift）+ loss warm-up
+# 原多层 TSM 配置（bsvd_c64_onlypast*.yml）不变；本配置专用单次 shift bank。
+#
+# 约定:
+#   temporal_max_delay: 4 → delay=1..4 通道组，前 4 帧有 zero pad
+#   temporal_warm_k: 4 与 max_delay 对齐（clip 上下文 + loss 裁剪一致）
+#   F_total = temporal_warm_k + core_temporal_frames  (= 4 + 11 = 15，resolve_temporal_warm_opt 自动写入)
+#   warmup_frames: 4 → loss 只监督后 11 帧，避免 shift 边界污染
+#   disable_internal_tsm: true → down/up/out 及 stage1+ 不再插入 TSM
+#   backbone: WNetRawSingleShift（不修改原 DenBlockRaw / WNetRaw）
+#   每个 stage 均为 DenBlockRawSingleShift：CvBlock 浅层 + 本 stage 一次 shift + 空间 U-Net
+#
+# 启动:
+#   python run_bsvd_single_shift_warm.py
+# 或:
+#   python Experimental_root/scripts/train.py -opt options/train/bsvd_c64_single_shift_warm.yml --launcher none
+#
+# 从旧多层 TSM 权重初始化 backbone（temporal_bank / temporal_fusion 随机初始化）:
+#   path.pretrain_network_g 指向 toFutureOnly checkpoint，strict_load_g: false
+
+name: bsvd_c64_single_shift_warm
+model_type: DenoisingModelTemporalWarm
+
+num_gpu: 1
+manual_seed: 10
+
+# K / warmup 与 temporal_max_delay 对齐（delay=1..4 → 前 4 帧不可靠）
+temporal_warm_k: &warm_k 4
+core_temporal_frames: &core_f 11
+
+datasets:
+  train:
+    name: DAVIS_dali
+    type: train_dali_raw_loader
+    trainset_dir: ./datasets/rxw-mp4/train
+    noise_ival: [1, 100]
+    batch_size_per_gpu: 8
+    patch_size: [128, 128]
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    blind: true
+
+  val:
+    name: rxw001_single_shift
+    type: ValFolderRawDatasetTemporalWarm
+    valsetdir: datasets/rxw-001/
+    num_validation_frames: 85
+    temporal_warm_k: *warm_k
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+network_g:
+  type: TSN_SingleShift
+  use_single_temporal_bank: true
+  temporal_max_delay: 4
+  temporal_shift_channels: ~
+  disable_internal_tsm: true
+  base_model: WNet_multistage_raw
+  shift_type: no_temporal_shift
+  shift_div: 8
+  inplace: false
+  net2d_opt:
+    chns: [64, 128, 256]
+    mid_ch: 64
+    shift_input: false
+    norm: 'none'
+    interm_ch: 64
+    act: 'relu6'
+    in_ch: 4
+    out_ch: 4
+
+path:
+  # 无预训练则设为 ~ ；从多层 TSM 迁移 backbone 时用 strict_load_g: false
+  pretrain_network_g: ~
+  strict_load_g: false
+  # resume_state: experiments/bsvd_c64_single_shift_warm/training_states/xxxx.state
+
+train:
+  temporal_warm_k: *warm_k
+  core_temporal_frames: *core_f
+  warmup_frames: *warm_k
+  optim_g:
+    type: Adam
+    lr: !!float 5e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000,250000,300000,350000,400000,450000,500000,550000,600000,650000]
+    gamma: 0.5
+  total_iter: !!float 7e5
+  warmup_iter: -1
+  gradient_clipping: 5
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+  rgb_pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+val:
+  temporal_warm_k: *warm_k
+  warmup_frames: *warm_k
+  val_freq: !!float 5e3
+  save_img: true
+  future_buffer_len: 2
+  patch_mod: 64
+  fp16: true
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

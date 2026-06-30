@@ -2,6 +2,7 @@ import os.path as osp
 
 
 import Experimental_root.archs
+import Experimental_root.losses  # noqa: F401
 import Experimental_root.models
 import Experimental_root.data
 import Experimental_root.scripts

@@ -78,6 +78,33 @@ def tensor2img(tensor, rgb2bgr=True, out_type=np.uint8, min_max=(0, 1)):
             if img_np.shape[2] == 1:  # gray image
                 img_np = np.squeeze(img_np, axis=2)
             else:
+                if img_np.shape[2] == 4:
+                    # Packed Bayer RAW (4ch: R,Gr,Gb,B) -> RAW mosaic -> ISP -> RGB
+                    # Note: visualization-only path; parameters should match ValFolderRawDataset's InvISP defaults.
+                    try:
+                        from Experimental_root.data.isp import ISP
+
+                        r_gain = 2.0
+                        b_gain = 2.0
+                        gamma = 2.2
+
+                        h, w, _ = img_np.shape
+                        packed = torch.from_numpy(img_np).permute(2, 0, 1).unsqueeze(0).contiguous()  # 1x4xHxW
+
+                        raw = torch.zeros((1, 1, h * 2, w * 2), dtype=torch.float32)  # 1x1x(H*2)x(W*2)
+                        raw[..., 0::2, 0::2] = packed[:, 0:1, :, :]  # R
+                        raw[..., 0::2, 1::2] = packed[:, 1:2, :, :]  # Gr
+                        raw[..., 1::2, 0::2] = packed[:, 2:3, :, :]  # Gb
+                        raw[..., 1::2, 1::2] = packed[:, 3:4, :, :]  # B
+
+                        isp = ISP(r_gain=r_gain, b_gain=b_gain, gamma=gamma)
+                        with torch.no_grad():
+                            rgb = isp(raw)  # 1x3x(H*2)x(W*2)
+
+                        img_np = rgb.squeeze(0).permute(1, 2, 0).cpu().numpy()  # HxWx3 in [0,1]
+                    except Exception:
+                        # Fallback: keep original 4ch tensor (may look incorrect as an image).
+                        pass
                 if rgb2bgr:
                     img_np = cv2.cvtColor(img_np, cv2.COLOR_RGB2BGR)
         elif n_dim == 2:

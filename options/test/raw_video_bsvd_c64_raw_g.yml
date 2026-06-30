@@ -1,0 +1,77 @@
+# Test configuration for RAW video denoising (G-conditioned)
+name: raw_video_bsvd_c64_raw_g
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  val_raw:
+    type: RawVideoDataset
+    # Folder structure:
+    #   <valsetdir>/<scene_name>/<raw_subdir>/*.raw
+    valsetdir: /data/lys/rxw/raw_test
+    raw_subdir: ~
+
+    # RAW geometry
+    height: 3000
+    width: 4000
+
+    # RAW normalization
+    white_level: 1023
+    blacklevel: 64
+
+    # Temporal
+    num_validation_frames: 85
+
+    # Gain used by test_raw_g.py (normalized internally as g/100)
+    valrawgain: 0
+
+    # If you don't have clean GT RAW, keep it as ~ (None), and dataset will set gt=lq.
+    gt_raw_subdir: ~
+
+network_g:
+  type: BSVDRaw_G
+  chns: [64, 128, 256]
+  mid_ch: 64
+  shift_input: False
+  norm: 'none'
+  interm_ch: 64
+  in_ch: 5
+  out_ch: 4
+  # raw-domain pretrain ckpt (adjust if you have a different file name/path)
+  pretrain_ckpt: "bsvd_g_best.pth"
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: True
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+    psnr_float:
+      type: calculate_psnr_float
+      crop_border: 2
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

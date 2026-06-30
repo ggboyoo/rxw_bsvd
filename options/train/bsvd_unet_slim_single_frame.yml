@@ -1,0 +1,109 @@
+# general settings
+# Single-frame RAW denoising baseline on the original mp4 DALI dataset.
+# TSN keeps the [N,F,C,H,W] training interface, but base_model=Unet_slim and
+# shift_type=no_temporal_shift make every frame denoised independently.
+name: bsvd_unet_slim_single_frame
+model_type: DenoisingModel
+
+num_gpu: 1  # set num_gpu: 0 for cpu mode
+manual_seed: 10
+
+# dataset and data loader settings
+datasets:
+  train:
+    name: DAVIS_dali
+    type: train_dali_raw_loader
+
+    trainset_dir: ./datasets/rxw-mp4/train
+    noise_ival: [1, 100]
+    batch_size_per_gpu: 8
+    temp_patch_size: 11
+    patch_size: [384, 384]
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    blind: true
+
+  val:
+    name: night
+    type: ValFolderRawDataset
+    valsetdir: /WorkSpace/liuys/BSVD/datasets/rxw-001
+    num_validation_frames: 85
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+network_g:
+  type: TSN
+  num_segments: 11
+  base_model: Unet_slim
+  shift_type: no_temporal_shift
+  shift_div: 8
+  shift_num: 0
+  inplace: false
+  net2d_opt:
+    num_res: 4
+    in_channel: 4
+    bc: 16
+    out_channel: 4
+    high_res_single_conv: false
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+
+train:
+  optim_g:
+    type: Adam
+    lr: !!float 1e-3
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000, 550000, 600000, 650000]
+    gamma: 0.5
+
+  total_iter: !!float 7e5
+  warmup_iter: -1
+  gradient_clipping: 5
+
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+  rgb_pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: 11
+  future_buffer_len: 0
+  patch_mod: 4
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: false
+
+dist_params:
+  backend: nccl
+  port: 29500

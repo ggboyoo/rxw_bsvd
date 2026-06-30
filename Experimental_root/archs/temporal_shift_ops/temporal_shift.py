@@ -1,6 +1,9 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from Experimental_root.archs.temporal_shift_ops.multi_delay_causal_shift import (
+    multi_delay_causal_shift,
+)
 from Experimental_root.models import global_queue_buffer
 
 class TemporalShift(nn.Module):
@@ -16,15 +19,46 @@ class TemporalShift(nn.Module):
         print('=> Using fold div: {}'.format(self.fold_div))
 
     def forward(self, x):
-        if 'TSM' in self.shift_type:
-            if self.net.training:
-                x = shift(x, self.n_segment, self.shift_type, fold_div=self.fold_div, inplace = self.inplace)
+        if "TSM" in self.shift_type or "multiDelayCausal" in self.shift_type:
+            if self.net.training or "multiDelayCausal" in self.shift_type:
+                x = shift(
+                    x,
+                    self.n_segment,
+                    self.shift_type,
+                    fold_div=self.fold_div,
+                    inplace=self.inplace,
+                )
             else:
-                x = batch_shift(x, self.shift_type, fold_div=self.fold_div, enable_past_buffer=self.enable_past_buffer)
+                x = batch_shift(
+                    x,
+                    self.shift_type,
+                    fold_div=self.fold_div,
+                    enable_past_buffer=self.enable_past_buffer,
+                )
 
         return self.net(x)
 
-def shift(x, n_segment, shift_type, fold_div=3, stride=1, inplace=False):
+
+def shift(
+    x,
+    n_segment,
+    shift_type,
+    fold_div=3,
+    stride=1,
+    inplace=False,
+    max_delay=4,
+    shift_channels=None,
+):
+    if "multiDelayCausal" in shift_type:
+        return multi_delay_causal_shift(
+            x,
+            n_segment,
+            max_delay=max_delay,
+            fold_div=fold_div,
+            shift_channels=shift_channels,
+            inplace=inplace,
+        )
+
     nt, c, h, w = x.size()
     n_batch = nt // n_segment
     x = x.view(n_batch, n_segment, c, h, w)

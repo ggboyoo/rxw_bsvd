@@ -1,0 +1,100 @@
+# =============================================================================
+# MSVDRaw — streaming inference on packed Bayer RAW video folders
+# =============================================================================
+# Used by:  python test_msvd.py -opt options/test/raw_video_msvd_raw.yml
+#
+# Model: MSVDRaw (past-only / TSM_toFutureOnly, shift_num=0)
+#   - One denoised packed-4ch frame per input frame (no pipeline flush).
+#   - Weights: TSN onlypast checkpoint with keys base_model.nets_list.{0,1}.*
+#     (e.g. from options/train/bsvd_c64_onlypast_resume.yml training).
+#
+# Dataset layout (same as test_raw.py / RawVideoDataset):
+#   <valsetdir>/<scene_name>/[<raw_subdir>/]*.raw
+#   If raw_subdir is ~ or empty, *.raw directly under <scene_name>/ are used.
+#
+# CLI overrides (see test_msvd.py):
+#   --patch_size 1024     center Bayer crop before pack (0 = full frame)
+#   --output_dir PATH     default: results/test_msvd_raw
+#   --save_suffix _msvd.png
+#   --cuda_device 0
+# =============================================================================
+
+name: raw_video_msvd_raw
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  val_raw:
+    type: RawVideoDataset
+    # Root containing one subfolder per scene
+    valsetdir: /data/lys/rxw/raw_test
+    # Subfolder name for .raw files; use ~ to read *.raw directly under scene dir
+    raw_subdir: ~
+
+    # Mosaic RAW geometry (Bayer H x W)
+    height: 3000
+    width: 4000
+
+    # Normalize: (raw - blacklevel) / (white_level - blacklevel)
+    white_level: 1023
+    blacklevel: 64
+
+    num_validation_frames: 85
+
+    # Optional clean GT RAW subdir; ~ means gt=lq (inference-only)
+    gt_raw_subdir: ~
+
+    # ISP for saving RGB visualizations (test_msvd.py)
+    isp_r_gain: 1.6597222   # 1 / 0.6015625
+    isp_b_gain: 2.6186523   # 1 / 0.3818359
+    isp_gamma: 2.2
+
+network_g:
+  type: MSVDRaw
+  chns: [64, 128, 256]
+  mid_ch: 64
+  shift_input: False
+  norm: 'none'
+  interm_ch: 64
+  act: 'relu'
+  in_ch: 4
+  out_ch: 4
+  # Legacy TSN / onlypast ckpt (nets_list.0/1). Place .pth in repo root or use absolute path.
+  pretrain_ckpt: "bsvd_onlypast.pth"
+
+path:
+  # If set, overrides pretrain_ckpt (BasicSR load_network on net_g state dict).
+  pretrain_network_g: ~
+  strict_load_g: true
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+    psnr_float:
+      type: calculate_psnr_float
+      crop_border: 2
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

@@ -1,0 +1,130 @@
+# Flow-only pretrain on clean pseudo-RAW (RGB -> InvISP, no sensor noise)
+name: fwts_flow_only_c64_raw
+model_type: FlowTrainModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  train:
+    name: DAVIS_dali
+    # Must align (video, t0, crop) with flow_gt.npy — cannot use train_dali_raw_loader.
+    type: train_flow_cached_loader
+
+    trainset_dir: ./datasets/rxw-mp4/train
+    flow_gt_cache_root: ./datasets/flow_gt_cache
+    flow_gt_use_mmap: true
+    flow_train_use_raw_cache: true
+    flow_prefetch_queue: 0
+    flow_clean_raw_only: true
+    inv_isp_random_wb: false
+    batch_size_per_gpu: 16
+    temp_patch_size: 12
+    patch_size: [128, 128]
+    max_number_patches: 300000
+    use_flip: false
+    use_rot: false
+
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    # flow_clean_raw_only 无 noise_map；blind 会 pop noise_map 导致 KeyError
+    blind: false
+
+  val:
+    name: rxw001
+    type: ValFolderRawFlowCachedDataset
+    valsetdir: datasets/rxw-001
+    flow_gt_cache_root: ./datasets/flow_gt_cache
+    num_validation_frames: 85
+    flow_clean_raw_only: true
+    blind: false
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+network_g:
+  type: FWTSFlow
+  num_segments: 12
+  in_ch: 4
+  use_pre_denoiser: false
+  spynet_pretrained: Experimental_root/flow_model/spynet.pth
+  freeze_spynet: false
+  isp_r_gain: 1.8
+  isp_b_gain: 1.5
+  isp_gamma: 2.2
+  max_flow: ~
+  align_corners: true
+
+path:
+  # Optional: init from full FWTS ckpt (loads pre_denoiser + flow_estimator only if strict_load_g: false)
+  pretrain_network_g: ~
+  strict_load_g: false
+
+train:
+  use_clean_gt_raw: true
+  train_pre_denoiser: false
+  # Teacher: packed RAW -> ISPTensor -> SEA-RAFT (RGB) -> flow down to packed grid
+  use_teacher_flow_only: true
+  flow_teacher_opt:
+    enable: true
+    use_precomputed_gt: true
+    flow_gt_cache_root: ./datasets/flow_gt_cache
+    cfg_path: ./sea_raft_teacher/config/eval/spring-M.json
+    weight_path: ./sea_raft_teacher/models/Tartan-C-T-TSKH-spring540x960-M.pth
+    scale: 0
+    rgb_isp_opt:
+      r_gain: 1.8
+      b_gain: 1.5
+      gamma: 2.2
+
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000, 550000, 600000, 650000]
+    gamma: 0.7
+
+  total_iter: !!float 3e5
+  warmup_iter: -1
+  gradient_clipping: 5
+
+  flow_distill_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+
+  flow_warp_opt: ~
+
+  flow_tv_opt:
+    type: FlowTVLoss
+    loss_weight: 0.01
+    reduction: mean
+
+val:
+  val_freq: !!float 5e3
+  save_img: false
+  save_flow_vis: true
+  save_warp_err_vis: true
+  save_teacher_flow_vis: true
+  save_teacher_warp_err_vis: true
+  flow_mag_percentile: 99
+  warp_err_percentile: 99
+  temp_psz: 12
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: true
+  metrics: ~
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

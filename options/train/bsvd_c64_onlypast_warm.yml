@@ -1,0 +1,116 @@
+# BSVD / TSN 单向时间位移 + 段首 K 帧 warm-up（loss / 指标不算前 K 帧）
+# 原 bsvd_c64_onlypast*.yml 不变；本配置使用 DenoisingModelTemporalWarm。
+#
+# 约定: F_total = core_temporal_frames + temporal_warm_k（解析时自动写入 temp_patch_size / num_segments / val.temp_psz）
+#   - 只改下面 K、core 两项即可，勿手写 total_temporal_frames
+#   - 训练: loss 只算后 core 帧；验证: chunk0 直推前 core 帧; chunk1+ 用前 K + core 帧
+#
+# 启动:
+#   python run_bsvd_onlypast_warm.py
+# 或:
+#   python Experimental_root/scripts/train.py -opt options/train/bsvd_c64_onlypast_warm.yml --launcher none
+
+name: bsvd_c64_onlypast_warm_fine
+model_type: DenoisingModelTemporalWarm
+
+num_gpu: 1
+manual_seed: 10
+
+# K 帧 warm-up；每 chunk 输出 core 帧，有历史时网络输入 K+core 帧（由 resolve_temporal_warm_opt 推导）
+temporal_warm_k: &warm_k 9
+core_temporal_frames: &core_f 11
+
+datasets:
+  train:
+    name: DAVIS_dali
+    type: train_dali_raw_loader
+    trainset_dir: ./datasets/rxw-mp4/train
+    noise_ival: [1, 100]
+    batch_size_per_gpu: 8
+    patch_size: [128, 128]
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    blind: true
+
+  val:
+    name: rxw001_warm
+    type: ValFolderRawDatasetTemporalWarm
+    valsetdir: datasets/rxw-001/001_frames
+    # 整段 eval 帧数（warm 上下文在推理时从序列内前 K 帧取，不额外多读）
+    num_validation_frames: 85
+    temporal_warm_k: *warm_k
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+network_g:
+  type: TSN
+  base_model: WNet_multistage_raw
+  shift_type: TSM_toFutureOnly
+  shift_div: 8
+  inplace: false
+  net2d_opt:
+    chns: [64, 128, 256]
+    mid_ch: 64
+    shift_input: false
+    norm: 'none'
+    interm_ch: 64
+    act: 'relu6'
+    in_ch: 4
+    out_ch: 4
+
+path:
+  pretrain_network_g: "experiments/bsvd_c64_onlypast_warm/models/net_g_latest.pth"
+  strict_load_g: true
+
+train:
+  temporal_warm_k: *warm_k
+  core_temporal_frames: *core_f
+  optim_g:
+    type: Adam
+    lr: !!float 5e-6
+    weight_decay: 0
+    betas: [0.9, 0.99]
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000]
+    gamma: 0.5
+  total_iter: !!float 10e5
+  warmup_iter: -1
+  gradient_clipping: 5
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+  rgb_pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+val:
+  temporal_warm_k: *warm_k
+  val_freq: !!float 5e3
+  save_img: true
+  future_buffer_len: 2
+  patch_mod: 64
+  fp16: true
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

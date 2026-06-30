@@ -1,0 +1,105 @@
+# general settings
+# Single-frame Unet_slim baseline trained with the original mp4 -> InvISP -> RAW DALI pipeline.
+name: bsvd_unet_slim_nots
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  train:
+    name: DAVIS_dali
+    type: train_dali_raw_loader
+
+    trainset_dir: ./datasets/rxw-mp4/train
+    noise_ival: [1, 100]
+    batch_size_per_gpu: 8
+    temp_patch_size: 20
+    patch_size: [96, 96]
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    blind: true
+
+  val:
+    name: night
+    type: ValFolderRawDataset
+    valsetdir: /WorkSpace/liuys/BSVD/datasets/rxw-001
+    num_validation_frames: 85
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+network_g:
+  type: TSN
+  num_segments: 20
+  base_model: Unet_slim_raw
+  shift_type: no_temporal_shift
+  shift_div: 8
+  inplace: false
+  net2d_opt:
+    in_ch: 4
+    out_ch: 4
+    bc: 8
+    num_res: 1
+    high_res_single_conv: true
+
+path:
+  # Pure Unet_slim/base_model checkpoints without "base_model." prefixes are supported.
+  pretrain_network_g: /WorkSpace/liuys/rxw/night_ggdn_slim_rgb2raw_shuffle_nomap/endo_denoising/models/355000_G.pth
+  strict_load_g: true
+
+train:
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000, 550000, 600000, 650000]
+    gamma: 0.5
+
+  total_iter: !!float 7e5
+  warmup_iter: -1
+  gradient_clipping: 5
+
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+  rgb_pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: 11
+  future_buffer_len: 2
+  patch_mod: 64
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

@@ -30,3 +30,50 @@ run_server7.py
 profile_main.py
 tmp/*
 paper
+
+# Local data, media, and model artifacts
+/datasets/*
+!/datasets/PUT_DATA_HERE
+/results_old/
+/experiments_old/
+/ISP_test/
+
+# Images and video
+*.jpg
+*.jpeg
+*.png
+*.bmp
+*.tif
+*.tiff
+*.webp
+*.gif
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# RAW / packed arrays
+*.raw
+*.dng
+*.arw
+*.cr2
+*.cr3
+*.nef
+*.nrw
+*.orf
+*.rw2
+*.raf
+*.srw
+*.x3f
+*.yuv
+*.bin
+*.npz
+*.memmap
+
+# Model weights and checkpoints
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+*.state

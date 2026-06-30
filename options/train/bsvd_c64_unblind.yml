@@ -83,7 +83,7 @@ train:
 
 # validation settings
 val:
-  val_freq: !!float 5e3
+  val_freq: !!float 1
   # val_freq: !!float 1e0
   save_img: true
   temp_psz: 11

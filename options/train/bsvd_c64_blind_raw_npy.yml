@@ -1,0 +1,153 @@
+# general settings
+name: rxw_ft
+model_type: DenoisingModel
+
+num_gpu: 1  # set num_gpu: 0 for cpu mode
+manual_seed: 10
+deterministic: false
+
+# dataset and data loader settings
+datasets:
+  train:
+    name: DAVIS_npy
+    type: train_raw_loader
+
+    # IMPORTANT:
+    # `train_raw_loader` 会递归扫描 `trainset_dir` 下所有“直接包含 *.npy 的目录”，
+    # 每个目录视为一个独立时间序列（避免跨 scene 拼接）。
+    trainset_dir: /data/lys/rxw/dark_npy/train/train
+
+    # noise strength (same meaning as train_dali_raw_loader: noise_ival range)
+    noise_ival: [1, 100]
+
+    batch_size_per_gpu: 8
+    temp_patch_size: 11     # F: number of frames in temporal patch
+
+    # Spatial patch size (on raw mosaic domain before packing to 4ch)
+    patch_size: [128,128]
+
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+
+    # data loader
+    num_worker_per_gpu: 4
+    use_shuffle: true
+    prefetch_mode: cuda
+    pin_memory: true
+    noise_shape: N
+    blind: true
+
+    # ---- npy input settings ----
+    # 'raw_mosaic' : each npy is Bayer mosaic with shape [H,W]
+    # 'rgb'        : each npy is RGB image with shape [H,W,3] or [3,H,W]
+    npy_type: raw_mosaic
+    # data backend: 'npy' (default) or 'memmap'
+    data_backend: npy
+    # when data_backend=memmap, each sequence directory should contain:
+    #   - frames.mmap
+    #   - frames_meta.npy
+    memmap_data_name: frames.mmap
+    memmap_meta_name: frames_meta.npy
+
+    # if your raw_mosaic npy is already scaled to [0,1], set to true.
+    raw_is_normalized: true
+
+    # if raw_is_normalized == false, enable normalization using these levels.
+    # (will also work as a safe default when raw_is_normalized == true)
+    blacklevel: 64
+    white_level: 1023
+
+    # time stride between consecutive temporal patches (default: 1)
+    # set temp_stride: 11 if you want non-overlapping temporal patches.
+    temp_stride: 1
+
+  val:
+    name: rxw003
+    type: ValFolderRawNpyDataset
+    valsetdir: /data/lys/rxw/dark_npy/train/test
+    num_validation_frames: 85
+    valrawgain: 64
+    blind: true
+    patch_size: [1024, 1400]   # 可改
+    # npy input settings
+    npy_type: raw_mosaic
+    raw_is_normalized: true
+    blacklevel: 64
+    white_level: 1023
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+# network structures
+network_g:
+  type: TSN
+  num_segments: 11
+  base_model: WNet_multistage_raw
+  shift_type: TSM
+  shift_div: 8
+  inplace: False
+  net2d_opt:
+    chns: [64, 128, 256]
+    mid_ch: 64
+    shift_input: False
+    norm: 'none'
+    interm_ch: 64
+    act: 'relu6'
+    in_ch: 4
+    out_ch: 4
+
+# path
+path:
+  pretrain_network_g: bsvd_raw.pth
+  strict_load_g: true
+
+# training settings
+train:
+  fp16: true
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000, 550000, 600000, 650000]
+    gamma: 0.7
+
+  total_iter: !!float 7e5
+  warmup_iter: -1  # no warm up
+  gradient_clipping: 5
+
+  # losses
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+# validation settings
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: 11
+  future_buffer_len: 2
+  patch_mod: 64
+  fp16: True
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+# logging settings
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~
+

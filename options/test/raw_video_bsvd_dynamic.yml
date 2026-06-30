@@ -1,0 +1,88 @@
+# =============================================================================
+# BSVDRaw — streaming inference for bsvd_dynamic (partial temporal shift)
+# =============================================================================
+# Used by:  python test_raw.py -opt options/test/raw_video_bsvd_dynamic.yml
+#
+# Model: BSVDRaw (bidirectional BiBufferConv pipeline)
+#   - shift_num 必须与训练配置 options/train/bsvd_dynamic.yml 中 TSN 的 shift_num 一致
+#   - 默认 shift_num=8：仅 temp1 的 8 个 BiBufferConv 带时间 buffer，temp2 为 StaticConv
+#   - shift_num 省略时全部 16 个 BiBufferConv（与 bsvd_c16_redesign 推理等价）
+#
+# Dataset layout (RawVideoDataset):
+#   <valsetdir>/<scene_name>/[<raw_subdir>/]*.raw
+#   If raw_subdir is ~ or empty, *.raw directly under <scene_name>/ are used.
+#
+# CLI overrides (see test_raw.py):
+#   --patch_size 1024     center Bayer crop before pack (0 = full frame)
+#   --output_dir PATH
+#   --cuda_device 0
+# =============================================================================
+
+name: raw_video_bsvd_dynamic
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  val_raw:
+    type: RawVideoDataset
+    valsetdir: /data/lys/rxw/raw_test
+    raw_subdir: ~
+
+    height: 3000
+    width: 4000
+
+    white_level: 1023
+    blacklevel: 64
+
+    num_validation_frames: 85
+
+    gt_raw_subdir: ~
+
+network_g:
+  type: BSVDRaw
+  chns: [16, 20, 24]
+  mid_ch: 16
+  shift_input: false
+  norm: 'none'
+  interm_ch: 16
+  act: 'relu6'
+  in_ch: 4
+  out_ch: 4
+  shift_num: 4
+  pretrain_ckpt: "experiments/bsvd_dynamic_s/models/net_g_570000.pth"
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+    psnr_float:
+      type: calculate_psnr_float
+      crop_border: 2
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

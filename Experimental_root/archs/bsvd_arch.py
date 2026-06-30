@@ -18,6 +18,34 @@ def replace_dict(ckpt_state, string_name='base_model.temp1.', replace_name=''):
         m_dict[k.replace(string_name, replace_name)] = v
     return m_dict
 
+
+def _remap_memcvblock_ckpt(state_dict, block):
+    """Map TSN/WNet CvBlock or TemporalShift keys to MemCvBlock conv modules.
+
+    Training (TSN): CvBlock uses c1/c2 as Conv2d or TemporalShift(net=Conv2d).
+    Inference (BSVDRaw): MemCvBlock uses BiBufferConv (c1.op.conv) or StaticConv (c1.op).
+    """
+    remapped = {}
+    for k, v in state_dict.items():
+        if not (k.startswith('c1.') or k.startswith('c2.')):
+            remapped[k] = v
+            continue
+        attr = 'c1' if k.startswith('c1.') else 'c2'
+        conv_mod = getattr(block, attr)
+        suffix = k[len(attr) + 1:]
+        if suffix.startswith('net.'):
+            suffix = suffix[4:]
+        elif suffix.startswith('op.conv.') or suffix.startswith('op.'):
+            remapped[k] = v
+            continue
+        if isinstance(conv_mod, (BiBufferConv, MonoBiBufferConv)):
+            remapped['{}.op.conv.{}'.format(attr, suffix)] = v
+        elif isinstance(conv_mod, StaticConv):
+            remapped['{}.op.{}'.format(attr, suffix)] = v
+        else:
+            remapped[k] = v
+    return remapped
+
 class ShiftConv(nn.Module):
     def __init__(self,
             in_channels,
@@ -113,19 +141,173 @@ class BiBufferConv(nn.Module):
         self.center = input_right
         return output
 
+
+class MonoShiftConv(nn.Module):
+    """Conv on shifted features aligned with TSM toFutureOnly: cat([x_{t-1}[:, :2*fold], x_t[:, 2*fold:]])."""
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride,
+        padding,
+        bias,
+    ) -> None:
+        super(MonoShiftConv, self).__init__()
+        self.conv = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride,
+            padding,
+            bias=bias,
+        )
+
+    def forward(self, past_2fold, tail):
+        return self.conv(torch.cat([past_2fold, tail], dim=1))
+
+
+class MonoBiBufferConv(nn.Module):
+    """Past-only toFutureOnly shift: every non-None step outputs immediately.
+    past head = previous input's [:2*fold] (self.left); missing history uses zeros."""
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride=1,
+        padding=0,
+        bias=True,
+    ) -> None:
+        super(MonoBiBufferConv, self).__init__()
+        self.op = MonoShiftConv(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride,
+            padding,
+            bias,
+        )
+        self.out_channels = out_channels
+        self.left = None
+
+    def reset(self):
+        self.left = None
+
+    def forward(self, input_right, verbose=False):
+        if input_right is None:
+            return None
+        n, c, h, w = input_right.size()
+        self.n, self.c, self.h, self.w = n, c, h, w
+        fold_div = 8
+        fold = c // fold_div
+        self.fold = fold
+
+        if self.left is not None:
+            past_h = self.left
+        else:
+            past_h = torch.zeros(
+                (n, 2 * fold, h, w),
+                device=input_right.device,
+                dtype=input_right.dtype,
+            )
+        tail = input_right[:, 2 * fold :, :, :]
+        output = self.op(past_h, tail)
+        self.left = input_right[:, : 2 * fold, :, :].detach().clone()
+        if verbose:
+            print('mono step %f' % torch.mean(output))
+        return output
+
+
+class StaticConv(nn.Module):
+    """Conv without temporal buffer; API-compatible with BiBufferConv / MonoBiBufferConv."""
+
+    def __init__(
+        self,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride=1,
+        padding=0,
+        bias=True,
+    ) -> None:
+        super(StaticConv, self).__init__()
+        self.op = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size,
+            stride,
+            padding,
+            bias=bias,
+        )
+        self.out_channels = out_channels
+
+    def reset(self):
+        pass
+
+    def forward(self, input_right, verbose=False):
+        if input_right is None:
+            return None
+        return self.op(input_right)
+
+
+def _shift_budget_take(shift_budget):
+    if shift_budget is None:
+        return True
+    limit = shift_budget.get('limit')
+    if limit is None:
+        shift_budget['added'] = shift_budget.get('added', 0) + 1
+        return True
+    if shift_budget.get('added', 0) < limit:
+        shift_budget['added'] = shift_budget.get('added', 0) + 1
+        return True
+    return False
+
+
+def _make_shift_conv(use_mono, in_ch, out_ch, shift_budget, kernel_size=3, stride=1, padding=0, bias=True):
+    use_buffer = _shift_budget_take(shift_budget)
+    if shift_budget is not None:
+        added = shift_budget.get('added', 0)
+        limit = shift_budget.get('limit')
+        if use_buffer:
+            label = 'MonoBiBufferConv' if use_mono else 'BiBufferConv'
+            print('Adding {}... ({}/{})'.format(
+                label, added, limit if limit is not None else 'all'))
+        else:
+            print('Using StaticConv (shift budget exhausted at {})'.format(limit))
+    if use_buffer:
+        cls = MonoBiBufferConv if use_mono else BiBufferConv
+        return cls(
+            in_ch, out_ch,
+            kernel_size=kernel_size,
+            stride=stride,
+            padding=padding,
+            bias=bias,
+        )
+    return StaticConv(
+        in_ch, out_ch,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        bias=bias,
+    )
+
+
 class MemCvBlock(nn.Module):
     '''(Conv2d => BN => ReLU) x 2'''
 
-    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu'):
+    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu', shift_budget=None):
         super(MemCvBlock, self).__init__()
         norm_fn = get_norm_function(norm)
         act_fn = get_act_function(act)
-        self.c1 = BiBufferConv(in_ch, out_ch, kernel_size=3,
-                            padding=1,bias=bias)
+        self.c1 = _make_shift_conv(
+            False, in_ch, out_ch, shift_budget, kernel_size=3, padding=1, bias=bias)
         self.b1 = norm_fn(out_ch)
         self.relu1 = act_fn(inplace=True)
-        self.c2 = BiBufferConv(out_ch, out_ch, kernel_size=3,
-                            padding=1,bias=bias)
+        self.c2 = _make_shift_conv(
+            False, out_ch, out_ch, shift_budget, kernel_size=3, padding=1, bias=bias)
         self.b2 = norm_fn(out_ch)
         self.relu2 = act_fn(inplace=True)
 
@@ -141,13 +323,50 @@ class MemCvBlock(nn.Module):
             x = self.relu2(x)
         return x
     def load(self, state_dict):
-        state_dict = replace_dict(state_dict, 'net.', 'op.conv.')
-        self.load_state_dict(state_dict)
-    
+        state_dict = _remap_memcvblock_ckpt(state_dict, self)
+        self.load_state_dict(state_dict, strict=False)
+
     def reset(self):
         self.c1.reset()
         self.c2.reset()
-    
+
+
+class MemCvBlockMono(nn.Module):
+    '''(Conv2d => BN => ReLU) x 2 with past-only temporal buffer (toFutureOnly).'''
+
+    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu', shift_budget=None):
+        super(MemCvBlockMono, self).__init__()
+        norm_fn = get_norm_function(norm)
+        act_fn = get_act_function(act)
+        self.c1 = _make_shift_conv(
+            True, in_ch, out_ch, shift_budget, kernel_size=3, padding=1, bias=bias)
+        self.b1 = norm_fn(out_ch)
+        self.relu1 = act_fn(inplace=True)
+        self.c2 = _make_shift_conv(
+            True, out_ch, out_ch, shift_budget, kernel_size=3, padding=1, bias=bias)
+        self.b2 = norm_fn(out_ch)
+        self.relu2 = act_fn(inplace=True)
+
+    def forward(self, x):
+        x = self.c1(x)
+        if x is not None:
+            x = self.b1(x)
+            x = self.relu1(x)
+        x = self.c2(x)
+        if x is not None:
+            x = self.b2(x)
+            x = self.relu2(x)
+        return x
+
+    def load(self, state_dict):
+        state_dict = _remap_memcvblock_ckpt(state_dict, self)
+        self.load_state_dict(state_dict, strict=False)
+
+    def reset(self):
+        self.c1.reset()
+        self.c2.reset()
+
+
 class CvBlock(nn.Module):
     '''(Conv2d => BN => ReLU) x 2'''
 
@@ -229,7 +448,7 @@ class InputCvBlock(nn.Module):
 class DownBlock(nn.Module):
     '''Downscale + (Conv2d => BN => ReLU)*2'''
 
-    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu'):
+    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu', shift_budget=None):
         super(DownBlock, self).__init__()
         self.out_channels = out_ch
         norm_fn = get_norm_function(norm)
@@ -240,7 +459,7 @@ class DownBlock(nn.Module):
             norm_fn(out_ch),
             act_fn(inplace=True),
         )
-        self.memconv = MemCvBlock(out_ch, out_ch, norm=norm, bias=bias, act=act)
+        self.memconv = MemCvBlock(out_ch, out_ch, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
     def reset(self):
         self.memconv.reset()
     def forward(self, x):
@@ -258,9 +477,9 @@ class DownBlock(nn.Module):
 class UpBlock(nn.Module):
     '''(Conv2d => BN => ReLU)*2 + Upscale'''
 
-    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu'):
+    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu', shift_budget=None):
         super(UpBlock, self).__init__()
-        self.memconv = MemCvBlock(in_ch, in_ch, norm=norm, bias=bias, act=act)
+        self.memconv = MemCvBlock(in_ch, in_ch, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
         self.convblock = nn.Sequential(
             nn.Conv2d(in_ch, out_ch*4, kernel_size=3, padding=1, bias=bias),
             nn.PixelShuffle(2)
@@ -280,8 +499,64 @@ class UpBlock(nn.Module):
     def load(self, ckpt_state):
         self.convblock[0].load_state_dict(extract_dict(ckpt_state,string_name='convblock.1.'))
         self.memconv.load(extract_dict(ckpt_state, string_name='convblock.0.'))
-        
 
+
+class DownBlockMono(nn.Module):
+    '''Downscale + MemCvBlockMono (past-only temporal shift).'''
+
+    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu', shift_budget=None):
+        super(DownBlockMono, self).__init__()
+        self.out_channels = out_ch
+        norm_fn = get_norm_function(norm)
+        act_fn = get_act_function(act)
+        self.convblock = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, stride=2, bias=bias),
+            norm_fn(out_ch),
+            act_fn(inplace=True),
+        )
+        self.memconv = MemCvBlockMono(out_ch, out_ch, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+
+    def reset(self):
+        self.memconv.reset()
+
+    def forward(self, x):
+        if x is not None:
+            self.n, self.in_channels, self.h, self.w = x.size()
+            x = self.convblock(x)
+        return self.memconv(x)
+
+    def load(self, ckpt_state):
+        self.convblock[0].load_state_dict(extract_dict(ckpt_state, string_name='convblock.0.'))
+        self.convblock[1].load_state_dict(extract_dict(ckpt_state, string_name='convblock.1.'))
+        self.memconv.load(extract_dict(ckpt_state, string_name='convblock.3.'))
+
+
+class UpBlockMono(nn.Module):
+    '''MemCvBlockMono + Upscale (past-only temporal shift).'''
+
+    def __init__(self, in_ch, out_ch, norm='bn', bias=True, act='relu', shift_budget=None):
+        super(UpBlockMono, self).__init__()
+        self.memconv = MemCvBlockMono(in_ch, in_ch, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.convblock = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch * 4, kernel_size=3, padding=1, bias=bias),
+            nn.PixelShuffle(2),
+        )
+        self.out_channels = out_ch
+
+    def reset(self):
+        self.memconv.reset()
+
+    def forward(self, x):
+        if x is not None:
+            self.n, self.in_channels, self.h, self.w = x.size()
+        x = self.memconv(x)
+        if x is not None:
+            x = self.convblock(x)
+        return x
+
+    def load(self, ckpt_state):
+        self.convblock[0].load_state_dict(extract_dict(ckpt_state, string_name='convblock.1.'))
+        self.memconv.load(extract_dict(ckpt_state, string_name='convblock.0.'))
 
 
 class OutputCvBlock(nn.Module):
@@ -309,6 +584,10 @@ class MemSkip(nn.Module):
     def __init__(self):
         super(MemSkip, self).__init__()
         self.mem_list = []
+
+    def reset(self):
+        self.mem_list.clear()
+
     def push(self, x):
         if x is not None:
             self.mem_list.insert(0,x)
@@ -331,7 +610,7 @@ class DenBlock(nn.Module):
         noise_map: array with noise map of dim [N, 1, H, W]
     """
 
-    def __init__(self, chns=[32, 64, 128], out_ch=3, in_ch=4, shift_input=False, norm='bn', bias=True,  act='relu', interm_ch=30, blind=False):
+    def __init__(self, chns=[32, 64, 128], out_ch=3, in_ch=4, shift_input=False, norm='bn', bias=True,  act='relu', interm_ch=30, blind=False, shift_budget=None):
         super(DenBlock, self).__init__()
         self.chs_lyr0, self.chs_lyr1, self.chs_lyr2 = chns
         if shift_input:
@@ -340,10 +619,10 @@ class DenBlock(nn.Module):
             self.inc = InputCvBlock(
                 num_in_frames=1, out_ch=self.chs_lyr0, in_ch=in_ch, norm=norm, bias=bias, act=act, interm_ch=interm_ch, blind=blind)
 
-        self.downc0 = DownBlock(in_ch=self.chs_lyr0, out_ch=self.chs_lyr1, norm=norm, bias=bias, act=act)
-        self.downc1 = DownBlock(in_ch=self.chs_lyr1, out_ch=self.chs_lyr2, norm=norm, bias=bias, act=act)
-        self.upc2 = UpBlock(in_ch=self.chs_lyr2, out_ch=self.chs_lyr1, norm=norm, bias=bias,    act=act)
-        self.upc1 = UpBlock(in_ch=self.chs_lyr1, out_ch=self.chs_lyr0, norm=norm, bias=bias,    act=act)
+        self.downc0 = DownBlock(in_ch=self.chs_lyr0, out_ch=self.chs_lyr1, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.downc1 = DownBlock(in_ch=self.chs_lyr1, out_ch=self.chs_lyr2, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.upc2 = UpBlock(in_ch=self.chs_lyr2, out_ch=self.chs_lyr1, norm=norm, bias=bias,    act=act, shift_budget=shift_budget)
+        self.upc1 = UpBlock(in_ch=self.chs_lyr1, out_ch=self.chs_lyr0, norm=norm, bias=bias,    act=act, shift_budget=shift_budget)
         self.outc = OutputCvBlock(in_ch=self.chs_lyr0, out_ch=out_ch, norm=norm, bias=bias,     act=act)
         self.skip1  = MemSkip()
         self.skip2  = MemSkip()
@@ -354,6 +633,9 @@ class DenBlock(nn.Module):
         self.downc1.reset()
         self.upc2.reset()
         self.upc1.reset()
+        self.skip1.reset()
+        self.skip2.reset()
+        self.skip3.reset()
     def load_from(self, ckpt_state):
         self.inc.load(extract_dict(ckpt_state, string_name='inc.'))
         self.downc0.load(extract_dict(ckpt_state, string_name='downc0.'))
@@ -412,7 +694,120 @@ class DenBlock(nn.Module):
             x_out = x2
             x_out[:, :3, :, :] = x1[:, :3, :, :] - x_out[:, :3, :, :]
             return x_out
-        
+
+
+class DenBlockRaw4(DenBlock):
+    """Packed RAW(4ch, RGGB) variant: residual over first 4 channels."""
+
+    def non_slice(self, x):
+        if x is None:
+            return None
+        return x[:, :4, :, :]
+
+    def none_minus(self, x1, x2):
+        if x1 is None or x2 is None:
+            return None
+        x_out = x2
+        x_out[:, :4, :, :] = x1[:, :4, :, :] - x_out[:, :4, :, :]
+        return x_out
+
+
+class DenBlockMono(nn.Module):
+    """DenBlock with past-only temporal buffers (TSM toFutureOnly layout)."""
+
+    def __init__(self, chns=[32, 64, 128], out_ch=3, in_ch=4, shift_input=False, norm='bn', bias=True,
+                 act='relu', interm_ch=30, blind=False, shift_budget=None):
+        super(DenBlockMono, self).__init__()
+        self.chs_lyr0, self.chs_lyr1, self.chs_lyr2 = chns
+        if shift_input:
+            self.inc = CvBlock(in_ch=in_ch, out_ch=self.chs_lyr0, norm=norm, bias=bias, act=act)
+        else:
+            self.inc = InputCvBlock(
+                num_in_frames=1, out_ch=self.chs_lyr0, in_ch=in_ch, norm=norm, bias=bias, act=act,
+                interm_ch=interm_ch, blind=blind)
+
+        self.downc0 = DownBlockMono(in_ch=self.chs_lyr0, out_ch=self.chs_lyr1, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.downc1 = DownBlockMono(in_ch=self.chs_lyr1, out_ch=self.chs_lyr2, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.upc2 = UpBlockMono(in_ch=self.chs_lyr2, out_ch=self.chs_lyr1, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.upc1 = UpBlockMono(in_ch=self.chs_lyr1, out_ch=self.chs_lyr0, norm=norm, bias=bias, act=act, shift_budget=shift_budget)
+        self.outc = OutputCvBlock(in_ch=self.chs_lyr0, out_ch=out_ch, norm=norm, bias=bias, act=act)
+        self.skip1 = MemSkip()
+        self.skip2 = MemSkip()
+        self.skip3 = MemSkip()
+        self.reset_params()
+
+    def reset(self):
+        self.downc0.reset()
+        self.downc1.reset()
+        self.upc2.reset()
+        self.upc1.reset()
+        self.skip1.reset()
+        self.skip2.reset()
+        self.skip3.reset()
+
+    def load_from(self, ckpt_state):
+        self.inc.load(extract_dict(ckpt_state, string_name='inc.'))
+        self.downc0.load(extract_dict(ckpt_state, string_name='downc0.'))
+        self.downc1.load(extract_dict(ckpt_state, string_name='downc1.'))
+        self.upc2.load(extract_dict(ckpt_state, string_name='upc2.'))
+        self.upc1.load(extract_dict(ckpt_state, string_name='upc1.'))
+        self.outc.load(extract_dict(ckpt_state, string_name='outc.'))
+
+    @staticmethod
+    def weight_init(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+
+    def reset_params(self):
+        for _, m in enumerate(self.modules()):
+            self.weight_init(m)
+
+    def forward(self, in1):
+        self.skip1.push(self.non_slice(in1))
+        x0 = self.inc(in1)
+        self.skip2.push(x0)
+        x1 = self.downc0(x0)
+        self.skip3.push(x1)
+        x2 = self.downc1(x1)
+        x2 = self.upc2(x2)
+        x1 = self.upc1(self.none_add(x2, self.skip3.pop(x2)))
+        x = self.outc(self.none_add(x1, self.skip2.pop(x1)))
+        x = self.none_minus(self.skip1.pop(x), x)
+        return x
+
+    def non_slice(self, x):
+        if x is None:
+            return None
+        return x[:, 0:3, :, :]
+
+    def none_add(self, x1, x2):
+        if x1 is None or x2 is None:
+            return None
+        return x1 + x2
+
+    def none_minus(self, x1, x2):
+        if x1 is None or x2 is None:
+            return None
+        x_out = x2
+        x_out[:, :3, :, :] = x1[:, :3, :, :] - x_out[:, :3, :, :]
+        return x_out
+
+
+class DenBlockRaw4Mono(DenBlockMono):
+    """RAW 4-channel variant of DenBlockMono."""
+
+    def non_slice(self, x):
+        if x is None:
+            return None
+        return x[:, :4, :, :]
+
+    def none_minus(self, x1, x2):
+        if x1 is None or x2 is None:
+            return None
+        x_out = x2
+        x_out[:, :4, :, :] = x1[:, :4, :, :] - x_out[:, :4, :, :]
+        return x_out
+
 
 class UNet(nn.Module):
     def __init__(self):
@@ -443,13 +838,16 @@ class BSVD(nn.Module):
     """
         Bidirection-buffer based framework with pipeline-style inference
     """
-    def __init__(self, chns=[32, 64, 128], mid_ch=3, shift_input=False, in_ch=4, out_ch=3, norm='bn', act='relu', interm_ch=30, blind=False, 
-                 pretrain_ckpt='./experiments/pretrained_ckpt/bsvd-64.pth'):
+    def __init__(self, chns=[32, 64, 128], mid_ch=3, shift_input=False, in_ch=3, out_ch=3, norm='bn', act='relu', interm_ch=30, blind=False, 
+                 shift_num=None, pretrain_ckpt='./experiments/pretrained_ckpt/bsvd-64.pth'):
         super(BSVD, self).__init__()
-        self.temp1 = DenBlock(chns=chns, out_ch=mid_ch, in_ch=in_ch,  shift_input=shift_input, norm=norm, act=act, blind=blind, interm_ch=interm_ch)
-        self.temp2 = DenBlock(chns=chns, out_ch=out_ch, in_ch=mid_ch, shift_input=shift_input, norm=norm, act=act, blind=blind, interm_ch=interm_ch)
+        self.shift_num_limit = shift_num
+        shift_budget = {'limit': shift_num, 'added': 0}
+        self.temp1 = DenBlock(chns=chns, out_ch=mid_ch, in_ch=in_ch,  shift_input=shift_input, norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+        self.temp2 = DenBlock(chns=chns, out_ch=out_ch, in_ch=mid_ch, shift_input=shift_input, norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
 
-        self.shift_num = self.count_shift()
+        self.shift_num = shift_budget['added']
+        print('=> BiBufferConv count: {}'.format(self.shift_num))
         # Init weights
         self.reset_params()
         if pretrain_ckpt is not None:
@@ -558,6 +956,278 @@ class BSVD(nn.Module):
             if "BiBufferConv" in str(type(module)):
                 count+=1
         return count
+
+
+@ARCH_REGISTRY.register()
+class BSVDRaw(nn.Module):
+    """
+    4-channel residual variant of BSVD for packed Bayer RAW (RGGB, 4ch).
+    """
+
+    def __init__(self, chns=[32, 64, 128], mid_ch=3, shift_input=False, in_ch=4, out_ch=4,
+                 norm='bn', act='relu', interm_ch=30, blind=False, shift_num=None,
+                 pretrain_ckpt='./experiments/pretrained_ckpt/bsvd_raw.pth'):
+        super(BSVDRaw, self).__init__()
+        self.shift_num_limit = shift_num
+        shift_budget = {'limit': shift_num, 'added': 0}
+        self.temp1 = DenBlockRaw4(chns=chns, out_ch=mid_ch, in_ch=in_ch, shift_input=shift_input,
+                                   norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+        self.temp2 = DenBlockRaw4(chns=chns, out_ch=out_ch, in_ch=mid_ch, shift_input=shift_input,
+                                   norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+
+        self.shift_num = shift_budget['added']
+        print('=> BiBufferConv count: {}'.format(self.shift_num))
+        self.reset_params()
+        if pretrain_ckpt is not None:
+            self.load(pretrain_ckpt)
+
+    def reset(self):
+        self.temp1.reset()
+        self.temp2.reset()
+
+    def load(self, path):
+        ckpt = torch.load(path)
+        print("load from %s" % path)
+        ckpt_state = ckpt['params']
+
+        if 'module' in list(ckpt_state.keys())[0]:
+            base_name = 'module.base_model.'
+        else:
+            base_name = 'base_model.'
+
+        ckpt_state_1 = extract_dict(ckpt_state, string_name=base_name + 'nets_list.0.')
+        ckpt_state_2 = extract_dict(ckpt_state, string_name=base_name + 'nets_list.1.')
+
+        self.temp1.load_from(ckpt_state_1)
+        self.temp2.load_from(ckpt_state_2)
+
+    @staticmethod
+    def weight_init(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+
+    def reset_params(self):
+        for _, m in enumerate(self.modules()):
+            self.weight_init(m)
+
+    def feedin_one_element(self, x):
+        x = self.temp1(x)
+        x = self.temp2(x)
+        return x
+
+    def forward(self, input, noise_map=None):
+        # N, F, C, H, W -> (N*F, C, H, W)
+        if noise_map is not None:
+            input = torch.cat([input, noise_map], dim=2)
+        N, F, C, H, W = input.shape
+        input = input.reshape(N * F, C, H, W)
+        base_out = self.streaming_forward(input)
+        NF, C, H, W = base_out.shape
+        base_out = base_out.reshape(N, F, C, H, W)
+        return base_out
+
+    def streaming_forward(self, input_seq):
+        """
+        pipeline-style inference (stream with bidirectional buffer)
+        """
+        out_seq = []
+        if isinstance(input_seq, torch.Tensor):
+            n, c, h, w = input_seq.shape
+            input_seq = [input_seq[i:i + 1, ...] for i in np.arange(n)]
+        assert type(input_seq) == list, "convert the input into a sequence"
+        _, c, h, w = input_seq[0].shape
+        with torch.no_grad():
+            for i, x in enumerate(input_seq):
+                x_cuda = x.cuda()
+                x_cuda = self.feedin_one_element(x_cuda)
+                out_seq.append(x_cuda)
+
+            end_out = self.feedin_one_element(None)
+            out_seq.append(end_out)
+
+            while 1:
+                end_out = self.feedin_one_element(None)
+                if len(out_seq) == (self.shift_num + len(input_seq)):
+                    break
+                out_seq.append(end_out)
+
+            out_seq_clip = out_seq[self.shift_num:]
+            self.reset()
+            return torch.cat(out_seq_clip, dim=0)
+
+    def count_shift(self):
+        count = 0
+        for _, module in self.named_modules():
+            if "BiBufferConv" in str(type(module)):
+                count += 1
+        return count
+
+
+@ARCH_REGISTRY.register()
+class MSVD(nn.Module):
+    """
+    Past-only streaming denoiser (toFutureOnly): channels [:2*fold] from the previous
+    step's input head (buffered in MonoBiBufferConv.left), tail from the current frame.
+    Streaming: one output tensor per input frame (no pipeline flush); first frame uses
+    zero past head.
+    """
+
+    def __init__(self, chns=[32, 64, 128], mid_ch=3, shift_input=False, in_ch=4, out_ch=3, norm='bn',
+                 act='relu', interm_ch=30, blind=False, shift_num=None,
+                 pretrain_ckpt='./experiments/pretrained_ckpt/bsvd-64.pth'):
+        super(MSVD, self).__init__()
+        self.shift_num_limit = shift_num
+        shift_budget = {'limit': shift_num, 'added': 0}
+        self.temp1 = DenBlockMono(chns=chns, out_ch=mid_ch, in_ch=in_ch, shift_input=shift_input,
+                                  norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+        self.temp2 = DenBlockMono(chns=chns, out_ch=out_ch, in_ch=mid_ch, shift_input=shift_input,
+                                  norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+        self.shift_num = 0
+        self.buffer_shift_num = shift_budget['added']
+        print('=> MonoBiBufferConv count: {} (streaming shift_num=0)'.format(self.buffer_shift_num))
+        self.reset_params()
+        if pretrain_ckpt is not None:
+            self.load(pretrain_ckpt)
+
+    def reset(self):
+        self.temp1.reset()
+        self.temp2.reset()
+
+    def load(self, path):
+        ckpt = torch.load(path)
+        print('load from %s' % path)
+        ckpt_state = ckpt['params']
+        if 'module' in list(ckpt_state.keys())[0]:
+            base_name = 'module.base_model.'
+        else:
+            base_name = 'base_model.'
+        ckpt_state_1 = extract_dict(ckpt_state, string_name=base_name + 'nets_list.0.')
+        ckpt_state_2 = extract_dict(ckpt_state, string_name=base_name + 'nets_list.1.')
+        self.temp1.load_from(ckpt_state_1)
+        self.temp2.load_from(ckpt_state_2)
+
+    @staticmethod
+    def weight_init(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+
+    def reset_params(self):
+        for _, m in enumerate(self.modules()):
+            self.weight_init(m)
+
+    def feedin_one_element(self, x):
+        x = self.temp1(x)
+        x = self.temp2(x)
+        return x
+
+    def forward(self, input, noise_map=None):
+        if noise_map is not None:
+            input = torch.cat([input, noise_map], dim=2)
+        N, F, C, H, W = input.shape
+        input = input.reshape(N * F, C, H, W)
+        base_out = self.streaming_forward(input)
+        NF, C, H, W = base_out.shape
+        base_out = base_out.reshape(N, F, C, H, W)
+        return base_out
+
+    def streaming_forward(self, input_seq):
+        out_seq = []
+        if isinstance(input_seq, torch.Tensor):
+            n, c, h, w = input_seq.shape
+            input_seq = [input_seq[i:i + 1, ...] for i in np.arange(n)]
+        assert type(input_seq) == list, 'convert the input into a sequence'
+        _, c, h, w = input_seq[0].shape
+        with torch.no_grad():
+            for i, x in enumerate(input_seq):
+                x_cuda = x.cuda()
+                x_cuda = self.feedin_one_element(x_cuda)
+                out_seq.append(x_cuda)
+            self.reset()
+            return torch.cat(out_seq, dim=0)
+
+    def count_shift(self):
+        return 0
+
+
+@ARCH_REGISTRY.register()
+class MSVDRaw(nn.Module):
+    """MSVD variant for packed Bayer RAW (4-channel residual)."""
+
+    def __init__(self, chns=[32, 64, 128], mid_ch=3, shift_input=False, in_ch=4, out_ch=4,
+                 norm='bn', act='relu', interm_ch=30, blind=False, shift_num=None,
+                 pretrain_ckpt='./experiments/pretrained_ckpt/bsvd_raw.pth'):
+        super(MSVDRaw, self).__init__()
+        self.shift_num_limit = shift_num
+        shift_budget = {'limit': shift_num, 'added': 0}
+        self.temp1 = DenBlockRaw4Mono(chns=chns, out_ch=mid_ch, in_ch=in_ch, shift_input=shift_input,
+                                      norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+        self.temp2 = DenBlockRaw4Mono(chns=chns, out_ch=out_ch, in_ch=mid_ch, shift_input=shift_input,
+                                      norm=norm, act=act, blind=blind, interm_ch=interm_ch, shift_budget=shift_budget)
+        self.shift_num = 0
+        self.buffer_shift_num = shift_budget['added']
+        print('=> MonoBiBufferConv count: {} (streaming shift_num=0)'.format(self.buffer_shift_num))
+        self.reset_params()
+        if pretrain_ckpt is not None:
+            self.load(pretrain_ckpt)
+
+    def reset(self):
+        self.temp1.reset()
+        self.temp2.reset()
+
+    def load(self, path):
+        ckpt = torch.load(path)
+        print('load from %s' % path)
+        ckpt_state = ckpt['params']
+        if 'module' in list(ckpt_state.keys())[0]:
+            base_name = 'module.base_model.'
+        else:
+            base_name = 'base_model.'
+        ckpt_state_1 = extract_dict(ckpt_state, string_name=base_name + 'nets_list.0.')
+        ckpt_state_2 = extract_dict(ckpt_state, string_name=base_name + 'nets_list.1.')
+        self.temp1.load_from(ckpt_state_1)
+        self.temp2.load_from(ckpt_state_2)
+
+    @staticmethod
+    def weight_init(m):
+        if isinstance(m, nn.Conv2d):
+            nn.init.kaiming_normal_(m.weight, nonlinearity='relu')
+
+    def reset_params(self):
+        for _, m in enumerate(self.modules()):
+            self.weight_init(m)
+
+    def feedin_one_element(self, x):
+        x = self.temp1(x)
+        x = self.temp2(x)
+        return x
+
+    def forward(self, input, noise_map=None):
+        if noise_map is not None:
+            input = torch.cat([input, noise_map], dim=2)
+        N, F, C, H, W = input.shape
+        input = input.reshape(N * F, C, H, W)
+        base_out = self.streaming_forward(input)
+        NF, C, H, W = base_out.shape
+        base_out = base_out.reshape(N, F, C, H, W)
+        return base_out
+
+    def streaming_forward(self, input_seq):
+        out_seq = []
+        if isinstance(input_seq, torch.Tensor):
+            n, c, h, w = input_seq.shape
+            input_seq = [input_seq[i:i + 1, ...] for i in np.arange(n)]
+        assert type(input_seq) == list, 'convert the input into a sequence'
+        _, c, h, w = input_seq[0].shape
+        with torch.no_grad():
+            for i, x in enumerate(input_seq):
+                x_cuda = x.cuda()
+                x_cuda = self.feedin_one_element(x_cuda)
+                out_seq.append(x_cuda)
+            self.reset()
+            return torch.cat(out_seq, dim=0)
+
+    def count_shift(self):
+        return 0
 #%%
 if __name__ == '__main__':
     pass

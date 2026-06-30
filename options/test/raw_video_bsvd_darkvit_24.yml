@@ -1,0 +1,86 @@
+# =============================================================================
+# BSVDDarkIRRepViT - streaming inference for bsvd_darkvit_24
+# =============================================================================
+# Used by:
+#   python test_raw.py -opt options/test/raw_video_bsvd_darkvit_24.yml
+#
+# Keep shift_type, shift_div, shift_num, and every net2d_opt field identical
+# to options/train/bsvd_darkvit_onestage.yml.
+# =============================================================================
+
+name: raw_video_bsvd_darkvit_24
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+datasets:
+  val_raw:
+    type: RawVideoDataset
+    valsetdir: /data/lys/rxw/raw_test
+    raw_subdir: ~
+
+    height: 3000
+    width: 4000
+    white_level: 1023
+    blacklevel: 64
+    num_validation_frames: 85
+    gt_raw_subdir: ~
+
+    isp_r_gain: 1.6597222
+    isp_b_gain: 2.6186523
+    isp_gamma: 2.2
+
+network_g:
+  type: BSVDDarkIRRepViT
+  base_model: DarkIRRepViT
+  shift_type: TSM
+  shift_div: 8
+  shift_num: 4
+  net2d_opt:
+    img_channel: 4
+    width: 24
+    middle_blk_num_enc: 2
+    middle_blk_num_dec: 2
+    enc_blk_nums: [1, 2, 3]
+    dec_blk_nums: [3, 1, 1]
+    repvit_kernel_size: 3
+    repvit_expansion: 1
+    repvit_use_se: false
+    repvit_drop: 0.0
+  pretrain_ckpt: experiments/bsvd_darkvit_24/models/net_g_335000.pth
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  visualization: results/raw_video_bsvd_darkvit_24
+
+val:
+  val_freq: !!float 5e3
+  save_img: true
+  temp_psz: -1
+  future_buffer_len: 0
+  patch_mod: 64
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+    psnr_float:
+      type: calculate_psnr_float
+      crop_border: 2
+      test_y_channel: false
+    ssim:
+      type: calculate_ssim
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

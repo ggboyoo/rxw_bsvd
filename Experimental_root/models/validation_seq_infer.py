@@ -7,7 +7,7 @@ from Experimental_root.models import global_queue_buffer
 
 
 
-def temp_denoise(model, noisyframe, sigma_noise, device, args=None):
+def temp_denoise(model, noisyframe, sigma_noise, device, args=None, coeff_a=None, coeff_b=None):
     '''Encapsulates call to denoising model and handles padding.
         Expects noisyframe to be normalized in [0., 1.]
     '''
@@ -20,17 +20,41 @@ def temp_denoise(model, noisyframe, sigma_noise, device, args=None):
         sigma_noise = torch.ones(
             (1, N, 1, H, W)).to(sigma_noise.device) * sigma_noise[0, 0, 0, 0]
 
-    if sigma_noise != None:
-        out = torch.clamp(model(noisyframe, noise_map=sigma_noise)[0, ...], 0., 1.) # Why this cannot work on multiple gpu? only one video loaded per time
+    # Prefer EMVD-style coefficients when provided.
+    if coeff_a is not None and coeff_b is not None:
+        coeff_a = torch.as_tensor(coeff_a, device=noisyframe.device, dtype=noisyframe.dtype)
+        coeff_b = torch.as_tensor(coeff_b, device=noisyframe.device, dtype=noisyframe.dtype)
+        try:
+            out_raw = model(noisyframe, coeff_a=coeff_a, coeff_b=coeff_b)
+        except TypeError:
+            out_raw = model(noisyframe, coeff_a, coeff_b)
     else:
-        out = torch.clamp(model(noisyframe)[0, ...], 0., 1.)
+        if sigma_noise is not None:
+            # For most temporal denoisers, forward signature is (x, noise_map=...).
+            # Some models (e.g. EMVD) may not accept noise_map; fall back gracefully.
+            try:
+                out_raw = model(noisyframe, noise_map=sigma_noise)
+            except TypeError:
+                # TSN_G/BSVD_G style models take the condition as positional arg.
+                try:
+                    out_raw = model(noisyframe, sigma_noise)
+                except TypeError:
+                    out_raw = model(noisyframe)
+        else:
+            out_raw = model(noisyframe)
+
+    # EMVD returns a dict; use refine_out for visualization/metrics.
+    if isinstance(out_raw, dict):
+        out_raw = out_raw.get('refine_out', out_raw.get('denoise_out'))
+
+    out = torch.clamp(out_raw[0, ...], 0., 1.)
     # out = reshape_for_model(out, 1, N, 3, H, W, args['model'], rev=True)
     torch.cuda.synchronize()
 
 
     return out.to(device)
 
-def denoise_seq(seq, noise_map, temp_psz, model_temporal, future_buffer_len=0, args=None):
+def denoise_seq(seq, noise_map, temp_psz, model_temporal, future_buffer_len=0, args=None, coeff_a=None, coeff_b=None):
     r"""Denoises a sequence of frames.
     During validation, We use MIMO with global buffer for ease of usage.
     During test, we use pipeline algorithm BSVD with Buffer in each block for better memory-fidelity tradeoff
@@ -69,7 +93,15 @@ def denoise_seq(seq, noise_map, temp_psz, model_temporal, future_buffer_len=0, a
             global_queue_buffer.set_future_buffer_length(0)
         inframes = seq[start: end_new]
 
-        denframes[start: end] = temp_denoise(model_temporal, inframes.to(device), noise_map, seq.device, args=args)[:num_batch_frames] 
+        denframes[start: end] = temp_denoise(
+            model_temporal,
+            inframes.to(device),
+            noise_map,
+            seq.device,
+            args=args,
+            coeff_a=coeff_a,
+            coeff_b=coeff_b,
+        )[:num_batch_frames]
 
     global_queue_buffer.set_future_buffer_length(0)
     if num_last_batch_frames > 0:
@@ -77,15 +109,39 @@ def denoise_seq(seq, noise_map, temp_psz, model_temporal, future_buffer_len=0, a
             last_sequence = torch.cat((seq[num_seg*temp_psz:], 
                                 torch.flip(seq[-(temp_psz-num_last_seg_frames)-1:-1], dims=[0])))
             if num_last_batch_frames == num_last_seg_frames:
-                out = temp_denoise(model_temporal, last_sequence.to(device), noise_map, seq.device, args=args)
+                out = temp_denoise(
+                    model_temporal,
+                    last_sequence.to(device),
+                    noise_map,
+                    seq.device,
+                    args=args,
+                    coeff_a=coeff_a,
+                    coeff_b=coeff_b,
+                )
                 denframes[num_seg*temp_psz:] = out[:num_last_seg_frames]
             else:
                 inframes = torch.cat((seq[num_batches*num_batch_frames : numframes-num_last_seg_frames],last_sequence))
-                out = temp_denoise(model_temporal, inframes.to(device), noise_map, seq.device, args=args)
+                out = temp_denoise(
+                    model_temporal,
+                    inframes.to(device),
+                    noise_map,
+                    seq.device,
+                    args=args,
+                    coeff_a=coeff_a,
+                    coeff_b=coeff_b,
+                )
                 denframes[num_batches*num_batch_frames:] = out[:num_last_batch_frames]
             if last_sequence is not None: del last_sequence
         else:
-            out = temp_denoise(model_temporal, seq[num_batches*num_batch_frames:].to(device), noise_map, seq.device, args=args)
+            out = temp_denoise(
+                model_temporal,
+                seq[num_batches*num_batch_frames:].to(device),
+                noise_map,
+                seq.device,
+                args=args,
+                coeff_a=coeff_a,
+                coeff_b=coeff_b,
+            )
             denframes[num_batches*num_batch_frames:] = out
         if out is not None: del out  
 

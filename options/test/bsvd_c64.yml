@@ -90,6 +90,7 @@ network_g:
   norm: 'none'
   interm_ch: 64
   act: 'relu6'
+  blind: True
   pretrain_ckpt: './experiments/pretrained_ckpt/bsvd-64.pth'
 
 

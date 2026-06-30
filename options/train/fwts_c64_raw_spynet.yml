@@ -1,0 +1,185 @@
+# =============================================================================
+# FWTS + trainable SPyNet optical flow (RAW denoising, gain 64)
+# =============================================================================
+# Pipeline:
+#   noisy RAW [N,F,4,H,W]
+#     -> SPyNetFlowEstimator on noisy RAW (trainable via flow supervision)
+#     -> MultiStageFlowAwareDenoiser (trainable, flow-guided temporal shift)
+#
+# Flow supervision:
+#   flow_gt   = SPyNet(clean RAW)           [teacher, no grad]
+#   flow_noisy = SPyNet(noisy RAW)          [student, from forward aux]
+#   loss      = FlowSupervisionLoss(flow_noisy, flow_gt)
+#
+# Launch:
+#   OMP_NUM_THREADS=16 CUDA_VISIBLE_DEVICES=0 python ./run.py \
+#     -opt ./options/train/fwts_c64_raw_spynet.yml
+# =============================================================================
+
+# general settings
+name: fwts_c64_raw_spynet
+model_type: DenoisingModel
+
+num_gpu: 1
+manual_seed: 10
+
+# dataset and data loader settings
+datasets:
+  train:
+    name: DAVIS_dali
+    type: train_dali_raw_loader
+
+    trainset_dir: /data/lys/video/output_night_videos_last_10_FlashVSR/1024
+    noise_ival: [1, 100]
+    batch_size_per_gpu: 8
+    temp_patch_size: 12
+    patch_size: [128, 128]
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    blind: true
+
+  val:
+    name: night
+    type: ValFolderRawDataset
+    valsetdir: /data/lys/video/output_night_videos_last_10_FlashVSR/1024_test
+    num_validation_frames: 85
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+# network (FWTS denoiser + trainable SPyNet flow on noisy RAW)
+network_g:
+  type: FWTS
+  num_segments: 12
+  stage_num: 2
+  in_ch: 4
+  out_ch: 4
+  chns: [64, 128, 256]
+  shift_input: false
+  norm: 'none'
+  interm_ch: 64
+  act: 'relu6'
+
+  # Skip pre-denoiser: predict flow directly on noisy RAW
+  use_pre_denoiser: false
+
+  # SPyNet on ISP RGB, flow downsampled to packed RAW grid
+  spynet_pretrained: Experimental_root/flow_model/spynet.pth
+  freeze_flow_estimator: false
+  freeze_spynet: false
+  pretrain_flow_ckpt: ~
+  strict_load_flow: false
+  max_flow: ~
+
+  # ISP for RAW->RGB inside flow branch (fixed gains; match val ISP if needed)
+  isp_r_gain: 1.8
+  isp_b_gain: 1.5
+  isp_gamma: 2.2
+
+  # Temporal shift
+  shift_div: 8
+  enable_shift: true
+  align_corners: true
+
+# path
+path:
+  pretrain_network_g: ~
+  strict_load_g: false
+  # resume_state: experiments/fwts_c64_raw_spynet/training_states/50000.state
+
+# training settings
+train:
+  optim_g:
+    type: Adam
+    lr: !!float 3e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000, 550000, 600000, 650000]
+    gamma: 0.7
+
+  total_iter: !!float 7e5
+  warmup_iter: -1
+  gradient_clipping: 5
+
+  # Main RAW reconstruction
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+  # RGB loss via differentiable ISP (optional auxiliary)
+  rgb_pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+  rgb_isp_opt:
+    r_gain: 1.8
+    b_gain: 1.5
+    gamma: 2.2
+
+  # Flow supervision: noisy flow vs clean-GT flow (updates SPyNet)
+  flow_supervision_opt:
+    type: FlowSupervisionLoss
+    loss_weight: 0.1
+    loss_type: l1
+    reduction: mean
+
+  # Optional flow regularization (enabled when flow estimator is trainable)
+  flow_warp_opt:
+    type: CharbonnierLoss
+    loss_weight: 0.05
+    reduction: mean
+    eps: 1.0e-6
+
+  flow_tv_opt:
+    type: FlowTVLoss
+    loss_weight: 0.005
+    reduction: mean
+
+# validation
+val:
+  val_freq: !!float 5e3
+  save_img: true
+
+  save_flow_vis: true
+  save_warp_err_vis: true
+  flow_vis_subdir: flow
+  flow_mag_percentile: 99
+  warp_err_percentile: 99
+
+  temp_psz: 11
+  future_buffer_len: 2
+  patch_mod: 64
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+# logging
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~
+
+# dist training (uncomment for multi-GPU)
+# dist_params:
+#   backend: nccl
+#   port: 29500

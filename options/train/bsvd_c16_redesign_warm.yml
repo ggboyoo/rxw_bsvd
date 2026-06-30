@@ -1,0 +1,123 @@
+# general settings
+# TSM: 双向 temporal shift（past + future），见 temporal_shift.shift / batch_shift
+# c16: U-Net 宽度 chns=[16,32,64], mid_ch/interm_ch=16（约为 c64 的 1/4 参数量）
+#
+# Temporal warm-up（已启用，symmetric / 双向 TSM）：
+#   K=4 → clip 前后各 +2 帧，F_total=4+11=15；loss 去掉首尾各 2 帧，只监督中间 11 帧。
+#   shift_type: TSM 时自动 temporal_warm_mode=symmetric；toFutureOnly 为 past_only。
+temporal_warm_k: &warm_k 4
+core_temporal_frames: &core_f 20
+# temporal_warm_mode: symmetric  # 可选；默认由 shift_type 推断
+name: bsvd_c16_redesign_warm
+model_type: DenoisingModelTemporalWarm
+
+num_gpu: 1  # set num_gpu: 0 for cpu mode
+manual_seed: 10
+
+# dataset and data loader settings
+datasets:
+  train:
+    name: DAVIS_dali
+    type: train_dali_raw_loader
+
+    trainset_dir: ./datasets/rxw-mp4/train
+    noise_ival: [1, 100]
+    batch_size_per_gpu: 8
+    # temp_patch_size: 15  # 由 resolve_temporal_warm_opt 写入 (K+core)
+    patch_size: [96, 96]
+    max_number_patches: 300000
+    use_flip: true
+    use_rot: true
+
+    use_shuffle: true
+    prefetch_mode: ~
+    noise_shape: N
+    blind: true
+
+  val:
+    name: night
+    type: ValFolderRawDatasetTemporalWarm
+    temporal_warm_k: *warm_k
+    # mp4 + image subfolders under valsetdir; mp4 validated first, then folders
+    valsetdir: /WorkSpace/liuys/BSVD/datasets/rxw-001
+    num_validation_frames: 85
+    valrawgain: 64
+    blind: true
+    inv_isp_random_wb: false
+    inv_isp_r_gain_range: [1.5, 2.5]
+    inv_isp_b_gain_range: [1.5, 3.0]
+    inv_isp_gamma: 2.2
+
+network_g:
+  type: TSN
+  # num_segments: 15  # 由 resolve_temporal_warm_opt 写入 (K+core)
+  base_model: WNet_multistage_raw
+  shift_type: TSM
+  shift_div: 8
+  inplace: False
+  net2d_opt:
+    chns: [16, 32, 64]
+    mid_ch: 16
+    shift_input: false
+    norm: 'none'
+    interm_ch: 16
+    act: 'relu6'
+    in_ch: 4
+    out_ch: 4
+
+path:
+  # bsvd_onlypast.pth 为 c64 结构；c16 首次训练请设为 ~，或 strict_load_g: false 仅加载 TSM 兼容部分
+  pretrain_network_g: experiments/bsvd_c16_redesign/models/net_g_615000.pth
+  strict_load_g: true
+  # resume_state: experiments/bsvd_c16_onlypast_toFutureOnly_night/training_states/50000.state
+
+train:
+  temporal_warm_k: *warm_k
+  core_temporal_frames: *core_f
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [50000, 100000, 150000, 200000, 250000, 300000, 350000, 400000, 450000, 500000, 550000, 600000, 650000]
+    gamma: 0.5
+
+  total_iter: !!float 7e5
+  warmup_iter: -1
+  gradient_clipping: 5
+
+  pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+  rgb_pixel_opt:
+    type: MSELoss
+    loss_weight: 1.0
+    reduction: mean
+
+val:
+  temporal_warm_k: *warm_k
+  val_freq: !!float 5e3
+  save_img: true
+  # temp_psz: 15  # 由 resolve_temporal_warm_opt 写入 (K+core)
+  future_buffer_len: 2
+  patch_mod: 64
+  fp16: true
+
+  metrics:
+    psnr:
+      type: calculate_psnr
+      crop_border: 2
+      test_y_channel: false
+
+logger:
+  print_freq: 100
+  save_checkpoint_freq: !!float 5e3
+  use_tb_logger: true
+  wandb:
+    project: ~
+    resume_id: ~

@@ -34,7 +34,11 @@ def create_train_val_dataloader(opt, logger):
             dataset_enlarge_ratio = dataset_opt.get('dataset_enlarge_ratio', 1)
             train_set = build_dataset(dataset_opt)
             
-            if dataset_opt['type'] == 'train_dali_loader':
+            if dataset_opt['type'] in [
+                'train_dali_loader',
+                'train_dali_raw_loader',
+                'train_flow_cached_loader',
+            ]:
                 train_loader = train_set
             else:
                 train_sampler = EnlargedSampler(train_set, opt['world_size'], opt['rank'], dataset_enlarge_ratio)
@@ -212,6 +216,9 @@ def train_pipeline(root_path, cmd=None):
         model.validation(val_loader, current_iter, tb_logger, opt['val']['save_img'])
     if tb_logger:
         tb_logger.close()
+
+
+
 
 
 if __name__ == '__main__':

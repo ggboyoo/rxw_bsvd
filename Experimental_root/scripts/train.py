@@ -3,6 +3,8 @@ from Experimental_root.scripts.train_pipeline import train_pipeline
 
 
 import Experimental_root.archs
+import Experimental_root.losses  # noqa: F401 — register FlowTVLoss etc.
+import Experimental_root.teachers  # noqa: F401
 import Experimental_root.models
 import Experimental_root.data
 import Experimental_root.scripts
